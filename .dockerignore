@@ -1,0 +1,11 @@
+.git
+.idea
+**/bin
+**/obj
+**/.vs
+logs
+artifacts
+*.user
+*.suo
+*.cache
+TestResults
