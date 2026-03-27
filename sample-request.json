@@ -2,8 +2,7 @@
   "runParams": {
     "geo": "RU",
     "language": "ru",
-    "device": "desktop",
-    "maxConcurrency": 1
+    "device": "desktop"
   },
   "sites": [
     { "url": "https://example.com" },

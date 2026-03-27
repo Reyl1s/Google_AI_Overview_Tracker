@@ -29,7 +29,8 @@ services:
       TZ: ${TZ:-Europe/Moscow}
       ConnectionStrings__Postgres: Host=db;Port=5432;Database=${POSTGRES_DB:-ai_overview_tracker};Username=${POSTGRES_USER:-postgres};Password=${POSTGRES_PASSWORD:-postgres}
       ARTIFACTS_ROOT: ${ARTIFACTS_ROOT:-/data/artifacts}
-      Runner__Headless: "true"
+      BRIGHTDATA_API_KEY: ${BRIGHTDATA_API_KEY:-}
+      BRIGHTDATA_ZONE: ${BRIGHTDATA_ZONE:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     ports:
       - "8080:8080"
@@ -40,4 +41,3 @@ services:
 volumes:
   pgdata:
   artifacts:
-

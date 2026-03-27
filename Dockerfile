@@ -1,4 +1,4 @@
-﻿# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0-preview AS build
 WORKDIR /src
@@ -11,9 +11,9 @@ COPY src/AiOverviewTracker.Api/AiOverviewTracker.Api.csproj src/AiOverviewTracke
 RUN dotnet restore src/AiOverviewTracker.Api/AiOverviewTracker.Api.csproj
 
 COPY src ./src
-RUN dotnet publish src/AiOverviewTracker.Api/AiOverviewTracker.Api.csproj -c Release -r linux-x64 --self-contained true -o /app/publish
+RUN dotnet publish src/AiOverviewTracker.Api/AiOverviewTracker.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
-FROM mcr.microsoft.com/playwright/dotnet:v1.52.0-noble AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-preview AS runtime
 WORKDIR /app
 
 ENV ASPNETCORE_URLS=http://+:8080
@@ -23,4 +23,4 @@ COPY --from=build /app/publish ./
 RUN mkdir -p /data/artifacts /app/logs
 
 EXPOSE 8080
-ENTRYPOINT ["./AiOverviewTracker.Api"]
+ENTRYPOINT ["dotnet", "AiOverviewTracker.Api.dll"]

@@ -11,7 +11,6 @@ public sealed class RunParamsDto
     public string Geo { get; set; } = "TH";
     public string Language { get; set; } = "en";
     public string Device { get; set; } = "desktop";
-    public int MaxConcurrency { get; set; } = 2;
 }
 
 public sealed class SiteInputDto

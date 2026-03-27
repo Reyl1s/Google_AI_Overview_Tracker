@@ -13,7 +13,6 @@ public sealed class CheckEntity
     public bool HasDomainInAiBlock { get; set; }
     public CheckStatus Status { get; set; }
     public string? ErrorMessage { get; set; }
-    public string? DetectorVersion { get; set; }
 
     public RunEntity Run { get; set; } = default!;
     public SiteEntity Site { get; set; } = default!;

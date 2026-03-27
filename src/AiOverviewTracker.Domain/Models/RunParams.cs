@@ -3,5 +3,4 @@
 public sealed record RunParams(
     string Geo,
     string Language,
-    string Device,
-    int MaxConcurrency);
+    string Device);

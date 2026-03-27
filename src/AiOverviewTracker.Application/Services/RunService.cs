@@ -14,13 +14,13 @@ public sealed class RunService(
     ITrackerDbContext db,
     IQueryGenerator queryGenerator,
     IGoogleSearchRunner googleSearchRunner,
-    IProxyProvider proxyProvider,
     IArtifactStorage artifactStorage,
     IExcelReportBuilder excelReportBuilder,
     ISiteContentExtractor siteContentExtractor,
     ILogger<RunService> logger)
 {
-    private const int TargetQueryCount = 30;
+    private const int MaxConcurrency = 100;
+    private const int TargetQueryCount = 100;
 
     public async Task<(Guid RunId, byte[] ExcelBytes)> ExecuteAsync(RunRequestDto request, CancellationToken ct)
     {
@@ -29,8 +29,7 @@ public sealed class RunService(
         var runParams = new RunParams(
             request.RunParams.Geo,
             request.RunParams.Language,
-            request.RunParams.Device,
-            request.RunParams.MaxConcurrency);
+            request.RunParams.Device);
 
         var run = new RunEntity
         {
@@ -88,7 +87,8 @@ public sealed class RunService(
         await db.SaveChangesAsync(ct);
 
         var checks = new List<CheckEntity>();
-        var semaphore = new SemaphoreSlim(runParams.MaxConcurrency, runParams.MaxConcurrency);
+        var queryRequestIds = new Dictionary<Guid, string>();
+        var semaphore = new SemaphoreSlim(MaxConcurrency, MaxConcurrency);
         var tasks = new List<Task>();
         var completedChecks = 0;
 
@@ -98,98 +98,115 @@ public sealed class RunService(
             {
                 await semaphore.WaitAsync(ct);
                 tasks.Add(Task.Run(async () =>
-                {
-                    try
-                    {
-                        var result = await googleSearchRunner.RunAsync(query.Text, site.Host, runParams, proxyProvider, ct);
-                        var check = new CheckEntity
-                        {
-                            Id = Guid.NewGuid(),
-                            RunId = run.Id,
-                            SiteId = site.Id,
-                            QueryId = query.Id,
-                            CheckedAtUtc = result.CheckedAtUtc,
-                            HasAiBlock = result.HasAiBlock,
-                            HasDomainInAiBlock = result.HasDomainInAiBlock,
-                            Status = result.Status,
-                            ErrorMessage = result.ErrorMessage,
-                            DetectorVersion = result.DetectorVersion
-                        };
+                                   {
+                                       try
+                                       {
+                                           var result = await googleSearchRunner.RunAsync(query.Text, site.Host, runParams, ct);
+                                           var check = new CheckEntity
+                                           {
+                                               Id = Guid.NewGuid(),
+                                               RunId = run.Id,
+                                               SiteId = site.Id,
+                                               QueryId = query.Id,
+                                               CheckedAtUtc = result.CheckedAtUtc,
+                                               HasAiBlock = result.HasAiBlock,
+                                               HasDomainInAiBlock = result.HasDomainInAiBlock,
+                                               Status = result.Status,
+                                               ErrorMessage = result.ErrorMessage
+                                           };
 
-                        lock (checks)
-                        {
-                            checks.Add(check);
-                        }
+                                           lock (checks)
+                                           {
+                                               checks.Add(check);
+                                           }
 
-                        if (result.HasAiBlock && result.HasDomainInAiBlock && result.ScreenshotBytes is { Length: > 0 })
-                        {
-                            var screenshotPath = await artifactStorage.SaveScreenshotAsync(run.Id, site.Host, query.Text, result.ScreenshotBytes, ct);
-                            var metaPath = await artifactStorage.SaveMetaAsync(run.Id, site.Host, query.Text, new
-                            {
-                                runId = run.Id,
-                                siteUrl = site.Url,
-                                host = site.Host,
-                                query = query.Text,
-                                checkedAtUtc = result.CheckedAtUtc,
-                                googleUrl = result.GoogleUrl,
-                                detectorVersion = result.DetectorVersion,
-                                runParams = request.RunParams
-                            }, ct);
+                                           if (!string.IsNullOrWhiteSpace(result.RequestId))
+                                           {
+                                               lock (queryRequestIds)
+                                               {
+                                                   queryRequestIds[query.Id] = result.RequestId;
+                                               }
+                                           }
 
-                            lock (checks)
-                            {
-                                check.Artifacts.Add(new ArtifactEntity
-                                {
-                                    Id = Guid.NewGuid(),
-                                    CheckId = check.Id,
-                                    Type = ArtifactType.Screenshot,
-                                    Path = screenshotPath,
-                                    CreatedAtUtc = DateTime.UtcNow
-                                });
-                                check.Artifacts.Add(new ArtifactEntity
-                                {
-                                    Id = Guid.NewGuid(),
-                                    CheckId = check.Id,
-                                    Type = ArtifactType.Meta,
-                                    Path = metaPath,
-                                    CreatedAtUtc = DateTime.UtcNow
-                                });
-                            }
-                        }
+                                           if (result is { HasAiBlock: true, HasDomainInAiBlock: true })
+                                           {
+                                               // var screenshotPath = await artifactStorage.SaveScreenshotAsync(run.Id, site.Host, query.Text, result.ScreenshotBytes, ct);
+                                               var metaPath = await artifactStorage.SaveMetaAsync(run.Id, site.Host, query.Text, new
+                                               {
+                                                   runId = run.Id,
+                                                   siteUrl = site.Url,
+                                                   host = site.Host,
+                                                   query = query.Text,
+                                                   checkedAtUtc = result.CheckedAtUtc,
+                                                   googleUrl = result.GoogleUrl,
+                                                   runParams = request.RunParams
+                                               }, ct);
+
+                                               lock (checks)
+                                               {
+                                                   // check.Artifacts.Add(new ArtifactEntity
+                                                   // {
+                                                   //     Id = Guid.NewGuid(),
+                                                   //     CheckId = check.Id,
+                                                   //     Type = ArtifactType.Screenshot,
+                                                   //     Path = screenshotPath,
+                                                   //     CreatedAtUtc = DateTime.UtcNow
+                                                   // });
+                                                   check.Artifacts.Add(new ArtifactEntity
+                                                   {
+                                                       Id = Guid.NewGuid(),
+                                                       CheckId = check.Id,
+                                                       Type = ArtifactType.Meta,
+                                                       Path = metaPath,
+                                                       CreatedAtUtc = DateTime.UtcNow
+                                                   });
+                                               }
+                                           }
                         
-                        var current = Interlocked.Increment(ref completedChecks);
-                        if (current % 50 == 0)
-                        {
-                            logger.LogInformation("Run {RunId}: completed {CompletedChecks} checks", run.Id, current);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        lock (checks)
-                        {
-                            checks.Add(new CheckEntity
-                            {
-                                Id = Guid.NewGuid(),
-                                RunId = run.Id,
-                                SiteId = site.Id,
-                                QueryId = query.Id,
-                                CheckedAtUtc = DateTime.UtcNow,
-                                HasAiBlock = false,
-                                HasDomainInAiBlock = false,
-                                Status = CheckStatus.Error,
-                                ErrorMessage = ex.Message
-                            });
-                        }
-                    }
-                    finally
-                    {
-                        semaphore.Release();
-                    }
-                }, ct));
+                                           var current = Interlocked.Increment(ref completedChecks);
+                                           if ((current % 50) == 0)
+                                           {
+                                               logger.LogInformation("Run {RunId}: completed {CompletedChecks} checks", run.Id, current);
+                                           }
+                                       }
+                                       catch (Exception ex)
+                                       {
+                                           lock (checks)
+                                           {
+                                               checks.Add(new CheckEntity
+                                               {
+                                                   Id = Guid.NewGuid(),
+                                                   RunId = run.Id,
+                                                   SiteId = site.Id,
+                                                   QueryId = query.Id,
+                                                   CheckedAtUtc = DateTime.UtcNow,
+                                                   HasAiBlock = false,
+                                                   HasDomainInAiBlock = false,
+                                                   Status = CheckStatus.Error,
+                                                   ErrorMessage = ex.Message
+                                               });
+                                           }
+                                       }
+                                       finally
+                                       {
+                                           semaphore.Release();
+                                       }
+                                   }, ct));
             }
         }
 
         await Task.WhenAll(tasks);
+
+        foreach (var (_, queries) in siteRecords)
+        {
+            foreach (var query in queries)
+            {
+                if (queryRequestIds.TryGetValue(query.Id, out var requestId))
+                {
+                    query.RequestId = requestId;
+                }
+            }
+        }
 
         db.Checks.AddRange(checks);
         var artifacts = checks.SelectMany(x => x.Artifacts).ToList();
@@ -218,11 +235,6 @@ public sealed class RunService(
 
     private static void ValidateRequest(RunRequestDto request)
     {
-        if (request.RunParams.MaxConcurrency is < 1 or > 5)
-        {
-            throw new RequestValidationException("runParams.maxConcurrency must be between 1 and 5.");
-        }
-
         if (request.Sites.Count == 0)
         {
             throw new RequestValidationException("sites must contain at least one site.");

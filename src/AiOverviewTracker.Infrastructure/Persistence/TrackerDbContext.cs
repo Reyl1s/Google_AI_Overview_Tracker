@@ -38,6 +38,7 @@ public sealed class TrackerDbContext(DbContextOptions<TrackerDbContext> options)
             cfg.ToTable("queries");
             cfg.HasKey(x => x.Id);
             cfg.Property(x => x.Text).IsRequired();
+            cfg.Property(x => x.RequestId);
             cfg.Property(x => x.Source).HasConversion<int>();
             cfg.HasOne(x => x.Site)
                 .WithMany(x => x.Queries)
