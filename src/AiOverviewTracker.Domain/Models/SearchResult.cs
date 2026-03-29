@@ -7,8 +7,8 @@ public sealed record SearchResult(
     CheckStatus Status,
     bool HasAiBlock,
     bool HasDomainInAiBlock,
+    string? RequestId,
     string? ErrorMessage,
-    string? DetectorVersion,
     string GoogleUrl,
     byte[]? ScreenshotBytes,
     string? Details);

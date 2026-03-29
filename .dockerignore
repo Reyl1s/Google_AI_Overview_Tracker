@@ -5,6 +5,7 @@
 **/.vs
 logs
 artifacts
+.env
 *.user
 *.suo
 *.cache

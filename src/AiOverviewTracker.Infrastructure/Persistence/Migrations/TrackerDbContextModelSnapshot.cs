@@ -57,9 +57,6 @@ namespace AiOverviewTracker.Infrastructure.Persistence.Migrations
                     b.Property<DateTime>("CheckedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
-                    b.Property<string>("DetectorVersion")
-                        .HasColumnType("text");
-
                     b.Property<string>("ErrorMessage")
                         .HasColumnType("text");
 
@@ -101,6 +98,9 @@ namespace AiOverviewTracker.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
+
+                    b.Property<string>("RequestId")
+                        .HasColumnType("text");
 
                     b.Property<Guid>("SiteId")
                         .HasColumnType("uuid");

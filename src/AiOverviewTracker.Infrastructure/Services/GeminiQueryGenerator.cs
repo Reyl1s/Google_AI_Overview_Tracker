@@ -17,6 +17,8 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
     };
 
     private readonly GeminiOptions _options = options.Value;
+    
+    private const int TargetQueryCount = 100;
 
     public async Task<QueryGenResult> GenerateAsync(SiteContext site, RunParams runParams, CancellationToken ct)
     {
@@ -130,7 +132,8 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
 
     private static string BuildPrompt(SiteContext site, RunParams runParams)
     {
-        var language = string.IsNullOrWhiteSpace(runParams.Language) ? "the requested language" : runParams.Language;
+        var geo = string.IsNullOrWhiteSpace(runParams.Geo) ? "RU" : runParams.Geo;
+        var language = string.IsNullOrWhiteSpace(runParams.Language) ? "ru" : runParams.Language;
         var topic = site.Topic ?? string.Empty;
         var title = site.Title ?? string.Empty;
         var description = site.Description ?? string.Empty;
@@ -141,6 +144,7 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
             You are an SEO & query-generation assistant. Your goal is to create Google search queries that are likely to trigger Google AI Overviews ("Обзор от ИИ" / AI Overviews / SGE) and that are semantically aligned with the provided website so that the website could plausibly be cited as a source inside the AI Overview.
 
             INPUT (verbatim, do not invent missing fields):
+            - geo: {{{geo}}}  // country/market code for Google SERP (e.g., "RU", "TH", "US"). Use it to localize query context when relevant.
             - language: {{{language}}}  // ISO-like string or human-readable (e.g., "ru", "en", "th", "de"). This MUST control the query language.
             - topic: {{{topic}}}
             - url: {{{site.Url}}}
@@ -149,7 +153,7 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
             - h1: {{{h1}}}
 
             TASK:
-            Generate EXACTLY 30 unique Google search queries in the language specified by "language".
+            Generate EXACTLY {{{TargetQueryCount}}} unique Google search queries in the language specified by "language".
             Queries must be strongly relevant to the site's topic and content. Use the site fields to infer the site's core entity, products/services, niche, and audience intent.
 
             PRIMARY OBJECTIVE:
@@ -176,10 +180,10 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
               "queries": [
                 "<query 1>",
                 "<query 2>",
-                "... exactly 30 total strings ..."
+                "... exactly {{{TargetQueryCount}}} total strings ..."
               ]
             }}
-            3) The array "queries" MUST contain exactly 30 items.
+            3) The array "queries" MUST contain exactly {{{TargetQueryCount}}} items.
             4) Each query must be:
                - between 4 and 12 words for most queries (at least 70 of them),
                - and up to 18 words for the rest (for complex questions),
@@ -187,8 +191,8 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
             5) Uniqueness:
                - no duplicates,
                - no trivial rewordings (avoid changing only one word),
-               - keep semantic diversity across the 30 queries.
-            6) Coverage mix (enforce across the 30 query strings):
+               - keep semantic diversity across the {{{TargetQueryCount}}} queries.
+            6) Coverage mix (enforce across the {{{TargetQueryCount}}} query strings):
                - 25% compare (comparisons, alternatives, "vs", "best"),
                - 25% howto (step-by-step, guides),
                - 20% explain (conceptual, "what is/why"),

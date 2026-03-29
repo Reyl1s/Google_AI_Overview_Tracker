@@ -1,4 +1,7 @@
-using System.Text.RegularExpressions;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 using AiOverviewTracker.Domain.Enums;
 using AiOverviewTracker.Domain.Interfaces;
@@ -6,356 +9,405 @@ using AiOverviewTracker.Domain.Models;
 using AiOverviewTracker.Infrastructure.Options;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Microsoft.Playwright;
-using Polly;
-using Polly.Timeout;
 
 namespace AiOverviewTracker.Infrastructure.Services;
 
-
 public sealed class GoogleSearchRunner(
-    IAiOverviewDetector detector,
-    IBlockDetector blockDetector,
-    ICaptchaSolver captchaSolver,
-    IOptions<RunnerOptions> options,
-    ILogger<GoogleSearchRunner> logger) : IGoogleSearchRunner
+    HttpClient httpClient,
+    IOptions<BrightDataOptions> options,
+    ILogger<GoogleSearchRunner> logger,
+    Func<TimeSpan, CancellationToken, Task>? delay = null) : IGoogleSearchRunner
 {
-    private readonly RunnerOptions _options = options.Value;
-    
-    private static int RandomMs(int min, int max) => Random.Shared.Next(min, max + 1);
+    private const string ApiKeyEnvironmentVariableName = "BRIGHTDATA_API_KEY";
+    private const string ZoneEnvironmentVariableName = "BRIGHTDATA_ZONE";
+    private static readonly TimeSpan[] RetryDelays =
+    [
+        TimeSpan.Zero,
+        TimeSpan.FromSeconds(5),
+        TimeSpan.FromSeconds(10)
+    ];
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private readonly BrightDataOptions _options = options.Value;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? Task.Delay;
 
-    public async Task<SearchResult> RunAsync(string query, string host, RunParams runParams, IProxyProvider proxyProvider, CancellationToken ct)
+    public async Task<SearchResult> RunAsync(string query, string host, RunParams runParams, CancellationToken ct)
     {
         var googleUrl = BuildGoogleUrl(query, runParams);
-        var timeoutPolicy = Policy.TimeoutAsync(TimeSpan.FromMilliseconds(_options.TimeoutMs), TimeoutStrategy.Optimistic);
-        var retryPolicy = Policy.Handle<Exception>().WaitAndRetryAsync(_options.RetryCount, _ => TimeSpan.FromSeconds(1));
-        var policy = Policy.WrapAsync(retryPolicy, timeoutPolicy);
+        var apiKey = Environment.GetEnvironmentVariable(ApiKeyEnvironmentVariableName)?.Trim();
+        var zone = Environment.GetEnvironmentVariable(ZoneEnvironmentVariableName)?.Trim();
 
-        return await policy.ExecuteAsync(async token =>
+        if (string.IsNullOrWhiteSpace(apiKey))
         {
-            using var playwright = await Playwright.CreateAsync();
-            var launchOptions = BuildLaunchOptions(proxyProvider.GetProxy());
+            return new SearchResult(
+                DateTime.UtcNow,
+                CheckStatus.Error,
+                false,
+                false,
+                null,
+                $"Bright Data API key is not configured. Set environment variable {ApiKeyEnvironmentVariableName}.",
+                googleUrl,
+                null,
+                "brightdata-api-key-missing");
+        }
 
-            await using var browser = await playwright.Chromium.LaunchAsync(launchOptions);
-            var context = await browser.NewContextAsync(BuildContextOptions(runParams));
-            await context.AddInitScriptAsync("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });");
+        if (string.IsNullOrWhiteSpace(zone))
+        {
+            return new SearchResult(
+                DateTime.UtcNow,
+                CheckStatus.Error,
+                false,
+                false,
+                null,
+                $"Bright Data zone is not configured. Set environment variable {ZoneEnvironmentVariableName}.",
+                googleUrl,
+                null,
+                "brightdata-zone-missing");
+        }
 
-            var page = await context.NewPageAsync();
-            
-            try
+        try
+        {
+            for (var attempt = 0; ; attempt++)
             {
-                await page.GotoAsync($"https://www.google.com/?hl={runParams.Language}&gl={runParams.Geo}", new PageGotoOptions
+                using var request = BuildRequest(googleUrl, apiKey, zone);
+                using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                var payload = await response.Content.ReadAsStringAsync(ct);
+
+                if (!response.IsSuccessStatusCode)
                 {
-                    WaitUntil = WaitUntilState.DOMContentLoaded,
-                    Timeout = 30_000
-                });
-            
-                try
+                    logger.LogWarning(
+                        "Bright Data request failed with status {StatusCode} for query '{Query}'. Payload: {Payload}",
+                        (int)response.StatusCode,
+                        query,
+                        payload);
+
+                    return new SearchResult(
+                        DateTime.UtcNow,
+                        CheckStatus.Error,
+                        false,
+                        false,
+                        null,
+                        $"Bright Data request failed with status {(int)response.StatusCode}.",
+                        googleUrl,
+                        null,
+                        "brightdata-http-error");
+                }
+
+                using var document = JsonDocument.Parse(payload);
+
+                if (TryGetPayloadError(document.RootElement, out var payloadError))
                 {
-                    // Иногда кнопка "Принять все" / "I agree" и т.п.
-                    var consentButton = page.Locator("button:has-text('Принять все'), button:has-text('I agree'), button:has-text('Accept all')");
-                    if (await consentButton.CountAsync() > 0)
+                    if (attempt < RetryDelays.Length)
                     {
-                        await consentButton.First.ClickAsync(new LocatorClickOptions { Timeout = 5_000 });
-                        await page.WaitForTimeoutAsync(500);
+                        var retryDelay = RetryDelays[attempt];
+                        logger.LogWarning(
+                            "Bright Data payload error for query '{Query}' on attempt {Attempt}. Retrying in {DelaySeconds}s. Error: {Error}",
+                            query,
+                            attempt + 1,
+                            retryDelay.TotalSeconds,
+                            payloadError);
+
+                        if (retryDelay > TimeSpan.Zero)
+                        {
+                            await _delay(retryDelay, ct);
+                        }
+
+                        continue;
                     }
-                }
-                catch
-                {
-                    // игнорируем — просто продолжаем
-                }
-            
-                var input = page.Locator("textarea[name='q'], input[name='q']").First;
 
-                await input.ClickAsync();
-                await page.WaitForTimeoutAsync(RandomMs(120, 380));
-            
-                // Вводим по символу с небольшими паузами
-                foreach (var ch in query)
-                {
-                    await page.Keyboard.TypeAsync(ch.ToString());
-                    await page.WaitForTimeoutAsync(RandomMs(20, 80));
-                }
+                    logger.LogWarning(
+                        "Bright Data payload error persisted after retries for query '{Query}'. Payload: {Payload}",
+                        query,
+                        payload);
 
-                await page.WaitForTimeoutAsync(RandomMs(200, 600));
-                await page.Keyboard.PressAsync("Enter");
-            
-                // Ждём появления результатов
-                await page.WaitForSelectorAsync("#search", new PageWaitForSelectorOptions
-                {
-                    Timeout = 30_000,
-                    State = WaitForSelectorState.Visible
-                });
-            
-                // Доп. пауза как у человека + подгрузка шрифтов/картинок
-                await page.WaitForTimeoutAsync(RandomMs(1600, 2000));
-
-                var hasAiBlock = await ExpandAiOverviewAndShowAllSourcesAsync(page);
-                var html = await page.ContentAsync();
-
-                if (!hasAiBlock)
-                {
-                    var block = await blockDetector.DetectAsync(html, token);
-                    switch (block.Status)
-                    {
-                        case CheckStatus.CaptchaRequired:
-                            return new SearchResult(DateTime.UtcNow,
-                                                    CheckStatus.CaptchaRequired,
-                                                    false,
-                                                    false,
-                                                    block.Message,
-                                                    null,
-                                                    googleUrl,
-                                                    null,
-                                                    "captcha");
-                        case CheckStatus.Blocked:
-                            return new SearchResult(DateTime.UtcNow,
-                                                    CheckStatus.Blocked,
-                                                    false,
-                                                    false,
-                                                    block.Message,
-                                                    null,
-                                                    googleUrl,
-                                                    null,
-                                                    "blocked");
-                        default:
-                            return new SearchResult(DateTime.UtcNow,
-                                                    CheckStatus.Completed,
-                                                    false,
-                                                    false,
-                                                    null,
-                                                    null,
-                                                    googleUrl,
-                                                    null,
-                                                    "not-found");
-                    }
+                    return new SearchResult(
+                        DateTime.UtcNow,
+                        CheckStatus.Error,
+                        false,
+                        false,
+                        null,
+                        payloadError,
+                        googleUrl,
+                        null,
+                        "brightdata-payload-error");
                 }
 
-                var detect = await detector.DetectAsync(page, host, token);
-                byte[]? screenshot = null;
-                if (detect is { HasAiBlock: true, HasDomainInAiBlock: true })
+                var parseResult = TryExtractSerpPayload(document.RootElement, out var serpRoot, out var parseError);
+                if (!parseResult)
                 {
-                    screenshot = await page.ScreenshotAsync(new PageScreenshotOptions { FullPage = false, Type = ScreenshotType.Jpeg, Quality = 10 });
+                    logger.LogWarning(
+                        "Bright Data response parsing failed for query '{Query}'. Payload: {Payload}",
+                        query,
+                        payload);
+
+                    return new SearchResult(
+                        DateTime.UtcNow,
+                        CheckStatus.Error,
+                        false,
+                        false,
+                        null,
+                        parseError,
+                        googleUrl,
+                        null,
+                        "brightdata-parse-error");
                 }
+
+                var analysis = AnalyzeResponse(serpRoot, host);
+                var requestId = ExtractRequestId(serpRoot);
 
                 return new SearchResult(
                     DateTime.UtcNow,
                     CheckStatus.Completed,
-                    detect.HasAiBlock,
-                    detect.HasDomainInAiBlock,
+                    analysis.HasAiOverview,
+                    analysis.HasTargetHost,
+                    requestId,
                     null,
-                    detect.DetectorVersion,
                     googleUrl,
-                    screenshot,
-                    detect.Details);
+                    null,
+                    analysis.Details);
             }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Google search failed for query '{Query}'", query);
-                return new SearchResult(DateTime.UtcNow, CheckStatus.Error, false, false, ex.Message, null, googleUrl, null, "error");
-            }
-            finally
-            {
-                await context.CloseAsync();
-                await browser.CloseAsync();
-            }
-        }, ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new SearchResult(
+                DateTime.UtcNow,
+                CheckStatus.Error,
+                false,
+                false,
+                null,
+                "Bright Data request timed out.",
+                googleUrl,
+                null,
+                "brightdata-timeout");
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Bright Data search failed for query '{Query}'", query);
+            return new SearchResult(
+                DateTime.UtcNow,
+                CheckStatus.Error,
+                false,
+                false,
+                null,
+                ex.Message,
+                googleUrl,
+                null,
+                "brightdata-error");
+        }
     }
-    
-    private static async Task<bool> ExpandAiOverviewAndShowAllSourcesAsync(IPage page)
-    {
-        await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
 
-        // Детектируем наличие AI Overview по заголовку
-        var aiHeader = page.Locator("text=/^(Обзор от ИИ|AI Overview)$/i").First;
-        if (!await aiHeader.IsVisibleAsync(new() { Timeout = 4000 }))
+    private HttpRequestMessage BuildRequest(string url, string apiKey, string zone)
+    {
+        var body = new BrightDataRequest(
+            zone,
+            url,
+            _options.Format,
+            _options.DataFormat);
+
+        var json = JsonSerializer.Serialize(body, JsonOptions);
+        var request = new HttpRequestMessage(HttpMethod.Post, _options.ApiUrl)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        return request;
+    }
+
+    private static bool TryExtractSerpPayload(JsonElement root, out JsonElement serpRoot, out string? error)
+    {
+        serpRoot = default;
+        error = null;
+
+        if (root.TryGetProperty("body", out var bodyElement) && bodyElement.ValueKind == JsonValueKind.String)
+        {
+            var body = bodyElement.GetString();
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                error = "Bright Data response body is empty.";
+                return false;
+            }
+
+            try
+            {
+                var innerDocument = JsonDocument.Parse(body);
+                serpRoot = innerDocument.RootElement.Clone();
+                innerDocument.Dispose();
+                return true;
+            }
+            catch (JsonException)
+            {
+                error = "Bright Data response body is not valid JSON.";
+                return false;
+            }
+        }
+
+        if (root.TryGetProperty("ai_overview", out _))
+        {
+            serpRoot = root;
+            return true;
+        }
+
+        error = "Bright Data response does not contain a parsable SERP payload.";
+        return false;
+    }
+
+    private static bool TryGetPayloadError(JsonElement root, out string? error)
+    {
+        error = null;
+
+        if (!root.TryGetProperty("status_code", out var statusCodeElement) || statusCodeElement.ValueKind != JsonValueKind.Number)
+        {
             return false;
-
-        // Кликаем "Развернуть" (div role=button / aria-label содержит "Развернуть" и "ИИ")
-        var expandBtn = page.Locator("div[role='button']")
-            .Filter(new LocatorFilterOptions
-            {
-                Has = page.Locator("[aria-label*='Развернуть']")
-            })
-            .Filter(new LocatorFilterOptions
-            {
-                HasTextString = "Развернуть"
-            })
-            .First;
-
-        // Fallback: иногда aria-label чуть другой или язык EN
-        var expandBtnFallback = page.Locator("div[role='button'][aria-label]")
-            .Filter(new LocatorFilterOptions
-            {
-                HasTextRegex = new Regex("^(Развернуть|Expand)$", RegexOptions.IgnoreCase)
-            })
-            .First;
-
-        if (await expandBtn.IsVisibleAsync(new() { Timeout = 1500 }) || await expandBtnFallback.IsVisibleAsync(new() { Timeout = 1500 }))
-        {
-            var btn = await expandBtn.IsVisibleAsync() ? expandBtn : expandBtnFallback;
-            await btn.ScrollIntoViewIfNeededAsync();
-            await btn.ClickAsync(new() { Timeout = 5000 });
         }
 
-        await page.WaitForTimeoutAsync(200);
+        var statusCode = statusCodeElement.GetInt32();
+        string? brdError = null;
+        string? brdErrorCode = null;
 
-        // Ищем "Показать все" в источниках
-        var showAll = page.Locator("div[role='button'][aria-label]")
-            .Filter(new LocatorFilterOptions
-            {
-                Has = page.Locator("span,div")
-                    .Filter(new LocatorFilterOptions { HasTextString = "Показать все" })
-            })
-            .First;
-
-        var showAllFallback = page.Locator("div[role='button'][aria-label]")
-            .Filter(new LocatorFilterOptions
-            {
-                HasTextRegex = new Regex("^(Показать\\s+все|Show\\s+all)$", RegexOptions.IgnoreCase)
-            })
-            .First;
-
-        var showAllBtn = (await showAll.IsVisibleAsync(new() { Timeout = 250 }))
-            ? showAll
-            : (await showAllFallback.IsVisibleAsync(new() { Timeout = 250 }) ? showAllFallback : null);
-
-        if (showAllBtn == null)
+        if (root.TryGetProperty("headers", out var headers) && headers.ValueKind == JsonValueKind.Object)
         {
-            // Прокручиваем вниз — обычно "Показать все" в правом/нижнем блоке источников
-            await page.Mouse.WheelAsync(0, 800);
-            await page.WaitForTimeoutAsync(120);
-            
-            showAllBtn = (await showAll.IsVisibleAsync(new() { Timeout = 250 }))
-                ? showAll
-                : (await showAllFallback.IsVisibleAsync(new() { Timeout = 250 }) ? showAllFallback : null);
+            if (headers.TryGetProperty("x-brd-error", out var errorElement) && errorElement.ValueKind == JsonValueKind.String)
+            {
+                brdError = errorElement.GetString();
+            }
+
+            if (headers.TryGetProperty("x-brd-error-code", out var errorCodeElement) && errorCodeElement.ValueKind == JsonValueKind.String)
+            {
+                brdErrorCode = errorCodeElement.GetString();
+            }
         }
 
-        if (showAllBtn != null)
+        if (statusCode >= 400)
         {
-            await showAllBtn.ScrollIntoViewIfNeededAsync();
-            // после scrollIntoView элемент может стать перекрыт — небольшой буфер
-            await page.WaitForTimeoutAsync(100);
-            await showAllBtn.ClickAsync(new() { Timeout = 5000 });
-        }
-        
-        await page.Mouse.WheelAsync(0, -800);
-        return true;
-    }
-    
-    private BrowserTypeLaunchOptions BuildLaunchOptions(ProxyConfig? proxy)
-    {
-        var launchOptions = new BrowserTypeLaunchOptions
-        {
-            Headless = _options.Headless,
-            Args =
-            [
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized"
-            ]
-        };
-
-        if (proxy is not null)
-        {
-            launchOptions.Proxy = new Proxy
-            {
-                Server = proxy.Server,
-                Username = proxy.Username,
-                Password = proxy.Password,
-                Bypass = proxy.Bypass
-            };
+            error = !string.IsNullOrWhiteSpace(brdError)
+                ? $"Bright Data payload error {statusCode}: {brdError}"
+                : $"Bright Data payload error {statusCode}.";
+            return true;
         }
 
-        return launchOptions;
+        if (!string.IsNullOrWhiteSpace(brdError))
+        {
+            error = !string.IsNullOrWhiteSpace(brdErrorCode)
+                ? $"Bright Data payload error {brdErrorCode}: {brdError}"
+                : $"Bright Data payload error: {brdError}";
+            return true;
+        }
+
+        return false;
     }
 
-    private static BrowserNewContextOptions BuildContextOptions(RunParams runParams)
+    private static string? ExtractRequestId(JsonElement root)
     {
-        var isMobile = runParams.Device.Equals("mobile", StringComparison.OrdinalIgnoreCase);
-        var locale = NormalizeLocale(runParams.Language);
-
-        return new BrowserNewContextOptions
+        if (!root.TryGetProperty("input", out var input) || input.ValueKind != JsonValueKind.Object)
         {
-            TimezoneId = ResolveBrowserTimezoneId(),
-            ViewportSize = isMobile
-                ? new ViewportSize
-                {
-                    Width = 390,
-                    Height = 844
-                }
-                : new ViewportSize
-                {
-                    Width = 1920,
-                    Height = 1080
-                },
-            DeviceScaleFactor = isMobile ? 3 : 1,
-            IsMobile = isMobile,
-            HasTouch = isMobile,
-            UserAgent = isMobile
-                ? "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            Locale = locale
-        };
-    }
-
-    private static string ResolveBrowserTimezoneId()
-    {
-        var timezoneId = TimeZoneInfo.Local.Id;
-        if (string.IsNullOrWhiteSpace(timezoneId))
-        {
-            return "UTC";
+            return null;
         }
 
-        return TimeZoneInfo.TryConvertWindowsIdToIanaId(timezoneId, out var ianaTimezoneId)
-            ? ianaTimezoneId
-            : timezoneId;
+        if (!input.TryGetProperty("request_id", out var requestIdElement) || requestIdElement.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        return requestIdElement.GetString();
     }
 
-    private static string BuildGoogleUrl(string query, RunParams runParams)
+    private AnalysisResult AnalyzeResponse(JsonElement root, string host)
     {
+        if (!root.TryGetProperty("ai_overview", out var aiOverview) || aiOverview.ValueKind != JsonValueKind.Object)
+        {
+            return new AnalysisResult(false, false, "not-found");
+        }
+
+        var hasTexts = aiOverview.TryGetProperty("texts", out var texts)
+            && texts.ValueKind == JsonValueKind.Array
+            && texts.GetArrayLength() > 0;
+
+        var references = ExtractReferenceHosts(aiOverview);
+        var targetHost = NormalizeHost(host);
+        var hasTargetHost = references.Any(sourceHost => HostMatches(sourceHost, targetHost));
+
+        return new AnalysisResult(
+            hasTexts || references.Count > 0,
+            hasTargetHost,
+            hasTargetHost ? "found" : "target-host-not-found");
+    }
+
+    private static HashSet<string> ExtractReferenceHosts(JsonElement aiOverview)
+    {
+        var hosts = new HashSet<string>(StringComparer.Ordinal);
+
+        if (!aiOverview.TryGetProperty("references", out var references) || references.ValueKind != JsonValueKind.Array)
+        {
+            return hosts;
+        }
+
+        foreach (var reference in references.EnumerateArray())
+        {
+            if (!reference.TryGetProperty("href", out var hrefElement) || hrefElement.ValueKind != JsonValueKind.String)
+            {
+                continue;
+            }
+
+            var href = hrefElement.GetString();
+            if (string.IsNullOrWhiteSpace(href))
+            {
+                continue;
+            }
+
+            if (!Uri.TryCreate(href, UriKind.Absolute, out var uri))
+            {
+                continue;
+            }
+
+            hosts.Add(NormalizeHost(uri.Host));
+        }
+
+        return hosts;
+    }
+
+    private string BuildGoogleUrl(string query, RunParams runParams)
+    {
+        var isMobile = string.Equals(runParams.Device, "mobile", StringComparison.OrdinalIgnoreCase);
+        var geo = string.IsNullOrWhiteSpace(runParams.Geo) ? "RU" : runParams.Geo;
+        var language = string.IsNullOrWhiteSpace(runParams.Language) ? "ru" : runParams.Language;
+
         var parts = new List<string>
         {
             $"q={Uri.EscapeDataString(query)}",
-            $"hl={Uri.EscapeDataString(runParams.Language)}",
+            "brd_json=1",
+            "brd_ai_overview=2",
+            $"brd_mobile={(isMobile ? "1" : "0")}",
+            $"gl={Uri.EscapeDataString(geo)}",
+            $"hl={Uri.EscapeDataString(language)}"
         };
 
-        if (!string.IsNullOrWhiteSpace(runParams.Geo))
-        {
-            parts.Add($"gl={Uri.EscapeDataString(runParams.Geo)}");
-        }
-
-        return $"https://www.google.com/search?{string.Join("&", parts)}";
+        return $"{_options.GoogleSearchBaseUrl}?{string.Join("&", parts)}";
     }
 
-    private static string NormalizeLocale(string language)
+    private static string NormalizeHost(string hostOrUrl)
     {
-        if (string.IsNullOrWhiteSpace(language))
+        var value = hostOrUrl.Trim().ToLowerInvariant();
+        if (value.StartsWith("www.", StringComparison.Ordinal))
         {
-            return "ru-RU";
+            value = value[4..];
         }
 
-        var trimmed = language.Trim();
-        if (trimmed.Equals("ru", StringComparison.OrdinalIgnoreCase))
-        {
-            return "ru-RU";
-        }
-
-        if (trimmed.Equals("en", StringComparison.OrdinalIgnoreCase))
-        {
-            return "en-US";
-        }
-
-        if (!trimmed.Contains('-', StringComparison.Ordinal))
-        {
-            return trimmed;
-        }
-
-        var parts = trimmed.Split('-', 2, StringSplitOptions.TrimEntries);
-        if (parts.Length != 2 || string.IsNullOrWhiteSpace(parts[0]) || string.IsNullOrWhiteSpace(parts[1]))
-        {
-            return trimmed;
-        }
-
-        return $"{parts[0].ToLowerInvariant()}-{parts[1].ToUpperInvariant()}";
+        return value.TrimEnd('.');
     }
+
+    private static bool HostMatches(string sourceHost, string targetHost)
+    {
+        return sourceHost == targetHost || sourceHost.EndsWith("." + targetHost, StringComparison.Ordinal);
+    }
+
+    private sealed record BrightDataRequest(
+        string Zone,
+        string Url,
+        string Format,
+        [property: JsonPropertyName("data_format")] string DataFormat);
+
+    private sealed record AnalysisResult(
+        bool HasAiOverview,
+        bool HasTargetHost,
+        string Details);
 }
