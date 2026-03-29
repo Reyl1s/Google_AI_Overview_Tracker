@@ -367,13 +367,18 @@ public sealed class GoogleSearchRunner(
 
     private string BuildGoogleUrl(string query, RunParams runParams)
     {
+        var isMobile = string.Equals(runParams.Device, "mobile", StringComparison.OrdinalIgnoreCase);
+        var geo = string.IsNullOrWhiteSpace(runParams.Geo) ? "RU" : runParams.Geo;
+        var language = string.IsNullOrWhiteSpace(runParams.Language) ? "ru" : runParams.Language;
+
         var parts = new List<string>
         {
             $"q={Uri.EscapeDataString(query)}",
             "brd_json=1",
             "brd_ai_overview=2",
-            !string.IsNullOrWhiteSpace(runParams.Geo) ? $"gl={Uri.EscapeDataString(runParams.Geo)}" : "gl=RU",
-            !string.IsNullOrWhiteSpace(runParams.Language) ? $"hl={Uri.EscapeDataString(runParams.Language)}" : "hl=ru"
+            $"brd_mobile={(isMobile ? "1" : "0")}",
+            $"gl={Uri.EscapeDataString(geo)}",
+            $"hl={Uri.EscapeDataString(language)}"
         };
 
         return $"{_options.GoogleSearchBaseUrl}?{string.Join("&", parts)}";

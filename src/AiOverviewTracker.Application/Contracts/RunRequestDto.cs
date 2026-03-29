@@ -2,15 +2,15 @@
 
 public sealed class RunRequestDto
 {
-    public RunParamsDto RunParams { get; set; } = new();
+    public RunParamsDto? RunParams { get; set; }
     public List<SiteInputDto> Sites { get; set; } = new();
 }
 
 public sealed class RunParamsDto
 {
-    public string Geo { get; set; } = "TH";
-    public string Language { get; set; } = "en";
-    public string Device { get; set; } = "desktop";
+    public string? Geo { get; set; }
+    public string? Language { get; set; }
+    public string? Device { get; set; }
 }
 
 public sealed class SiteInputDto

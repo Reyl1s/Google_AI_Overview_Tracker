@@ -1,15 +1,18 @@
-﻿{
-  "runParams": {
-    "geo": "RU",
-    "language": "ru",
-    "device": "desktop"
-  },
+{
   "sites": [
-    { "url": "https://example.com" },
-    { "url": "https://example2.com", "topic": "home coffee grinders" },
+    {
+      "url": "https://example.com"
+    },
+    {
+      "url": "https://example2.com",
+      "topic": "home coffee grinders"
+    },
     {
       "url": "https://example3.com",
-      "queries": ["best coffee grinder", "how to choose burr grinder"]
+      "queries": [
+        "best coffee grinder",
+        "how to choose burr grinder"
+      ]
     }
   ]
 }

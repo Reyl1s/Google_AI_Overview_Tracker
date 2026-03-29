@@ -27,9 +27,9 @@ public sealed class RunService(
         ValidateRequest(request);
 
         var runParams = new RunParams(
-            request.RunParams.Geo,
-            request.RunParams.Language,
-            request.RunParams.Device);
+            request.RunParams?.Geo,
+            request.RunParams?.Language,
+            request.RunParams?.Device);
 
         var run = new RunEntity
         {
@@ -235,7 +235,7 @@ public sealed class RunService(
 
     private static void ValidateRequest(RunRequestDto request)
     {
-        if (request.Sites.Count == 0)
+        if (request.Sites is null || request.Sites.Count == 0)
         {
             throw new RequestValidationException("sites must contain at least one site.");
         }

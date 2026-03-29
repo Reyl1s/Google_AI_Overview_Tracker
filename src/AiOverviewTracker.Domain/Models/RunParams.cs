@@ -1,6 +1,6 @@
 ﻿namespace AiOverviewTracker.Domain.Models;
 
 public sealed record RunParams(
-    string Geo,
-    string Language,
-    string Device);
+    string? Geo,
+    string? Language,
+    string? Device);

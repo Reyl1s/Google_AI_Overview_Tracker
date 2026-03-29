@@ -132,7 +132,8 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
 
     private static string BuildPrompt(SiteContext site, RunParams runParams)
     {
-        var language = string.IsNullOrWhiteSpace(runParams.Language) ? "the requested language" : runParams.Language;
+        var geo = string.IsNullOrWhiteSpace(runParams.Geo) ? "RU" : runParams.Geo;
+        var language = string.IsNullOrWhiteSpace(runParams.Language) ? "ru" : runParams.Language;
         var topic = site.Topic ?? string.Empty;
         var title = site.Title ?? string.Empty;
         var description = site.Description ?? string.Empty;
@@ -143,6 +144,7 @@ public sealed class GeminiQueryGenerator(HttpClient httpClient, IOptions<GeminiO
             You are an SEO & query-generation assistant. Your goal is to create Google search queries that are likely to trigger Google AI Overviews ("Обзор от ИИ" / AI Overviews / SGE) and that are semantically aligned with the provided website so that the website could plausibly be cited as a source inside the AI Overview.
 
             INPUT (verbatim, do not invent missing fields):
+            - geo: {{{geo}}}  // country/market code for Google SERP (e.g., "RU", "TH", "US"). Use it to localize query context when relevant.
             - language: {{{language}}}  // ISO-like string or human-readable (e.g., "ru", "en", "th", "de"). This MUST control the query language.
             - topic: {{{topic}}}
             - url: {{{site.Url}}}

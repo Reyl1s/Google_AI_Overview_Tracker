@@ -58,6 +58,42 @@ public sealed class RunServiceTests
         savedQuery.Source.Should().Be(QuerySource.Provided);
     }
 
+    [Fact]
+    public async Task ExecuteAsync_AllowsMissingRunParams()
+    {
+        var options = new DbContextOptionsBuilder<TrackerDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+
+        await using var db = new TrackerDbContext(options);
+
+        var service = new RunService(
+            db,
+            new StubQueryGenerator(),
+            new StubGoogleSearchRunner(),
+            new StubArtifactStorage(),
+            new StubExcelReportBuilder(),
+            new StubSiteContentExtractor(),
+            NullLogger<RunService>.Instance);
+
+        var request = new RunRequestDto
+        {
+            Sites =
+            [
+                new SiteInputDto
+                {
+                    Url = "https://example.com",
+                    Queries = ["test query"]
+                }
+            ]
+        };
+
+        await service.ExecuteAsync(request, CancellationToken.None);
+
+        var savedRun = await db.Runs.SingleAsync();
+        savedRun.ParamsJson.Should().Be("null");
+    }
+
     private sealed class StubGoogleSearchRunner : IGoogleSearchRunner
     {
         public Task<SearchResult> RunAsync(string query, string host, RunParams runParams, CancellationToken ct)
